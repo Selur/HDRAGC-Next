@@ -1,108 +1,136 @@
-# HDRAGC-Next
+# HDRAGC-Next — adaptive shadow brightening for AviSynth+ and VapourSynth
 
-Adaptive shadow brightening / local tone mapping filter for AviSynth+.
-Modern successor to the classic HDRAGC: Laplacian-pyramid decomposition,
-spatially-adaptive shadow gain, temporal parameter smoothing with robust
-scene-cut detection, hue-preserving chroma handling, and high-bit-depth
-pipeline with blue-noise dithering.
+HDRAGCNext brightens the shadows of SDR video and compresses highlights a little (local tone mapping), without
+flicker, halos or lifted blacks in bright scenes. It is a modern successor to the classic HDRAGC.
 
-## Features
+This is a fork of [denmase/HDRAGC-Next](https://github.com/denmase/HDRAGC-Next): one plugin file for both hosts, SIMD
+kernels chosen at run time (SSE2 to AVX2, NEON) and builds for Windows, Linux and macOS.
 
-- **Local tone mapping** — tone curve applied on the coarsest Laplacian level,
-  modulated per-pixel by a shadow mask (no halo, no lifted blacks in bright scenes)
-- **Asymmetric lift rule** — positive (shadow) lift is mask-modulated, negative
-  (highlight compression) is always fully applied
-- **Temporal stabilization** — IIR smoothing of curve parameters (not pixels),
-  two-threshold scene-cut hysteresis (flash/fade safe), deterministic window mode
-- **Auto points with guard band + stretch blending** — percentile stretch that
-  does not crush shadows and does not re-gamma the image into haze
-- **Chroma** — luma-ratio saturation compensation, hue-preserving soft clamp
-- **Quality** — float32 internal, 8-16 bit I/O, ordered/blue-noise dithering,
-  ~66 fps at 640x480 (2-core, AVX2)
-- **Debug** — `show="mask"|"base"|"lift"` visualizations
+## How it works
 
-## Parameters (abridged)
+- **Tone curve per frame:** black and white point come from the luma percentiles, with a guard band so that shadows
+  are not crushed. The curve lifts shadows and compresses highlights.
+- **Local:** the curve is applied to the coarsest level of a Laplacian pyramid. The lift follows a shadow mask,
+  the compression applies everywhere; detail is added back unchanged except at strong edges near black and white.
+- **Temporal:** the curve parameters are smoothed over time, not the pixels. A scene cut restarts the smoothing, a
+  single flash or a fade does not.
+- **Chroma:** saturation follows the local brightness gain, with a soft limit that keeps the hue. A colour cast of the
+  whole frame is not amplified.
 
-| Parameter | Default | Notes |
+The result of a frame depends only on the clip, not on the order in which frames are requested or on the number of
+threads. Every instruction set and both hosts give the same output.
+
+## Formats
+
+| | AviSynth+ | VapourSynth (API 4) |
 |---|---|---|
-| `strength` | 0.8 | shadow lift strength |
-| `protect_highlights` | 0.8 | highlight compression |
-| `auto_points` | true | auto black/white point (p01/p99 + guard band) |
-| `temporal` / `temporal_mode` | 0.85 / "iir" | parameter smoothing; "window" = deterministic |
-| `scene_cut` / `scene_cut_low` / `scene_cooldown` | 0.35 / 0.20 / 3 | cut hysteresis |
-| `local_mix` | 1.0 | 0 = global curve, 1 = fully local |
-| `shadow_threshold` | 0.35 | shadow mask threshold; <=0 = auto from p50 |
-| `mask_gamma` | 2.0 | mask rolloff; use ~1.2 for "recovery" look |
-| `levels` | 4 | Laplacian pyramid levels |
-| `chroma_mode` | "luma_ratio" | or "simple" |
-| `output_bits` | 0 | 0 = same as input; 8/10/12/14/16 |
-| `dither` | "blue" | "none" / "ordered" / "blue" |
-| `show` | "none" | "mask" / "base" / "lift" |
+| Colour | planar Y, YUV(A); alpha is passed through | Gray, YUV |
+| Samples | 8, 10, 12, 14, 16 bit integer | 8, 10, 12, 14, 16 bit integer |
+| Not supported | RGB, YUY2, 32 bit float | RGB, float |
 
-Recovery preset for underexposed content: `strength=1.0, protect_highlights=0.9,
-shadow_threshold=0.45, mask_gamma=1.2`.
+The output has the input format; `output_bits` changes the bit depth (not for clips with alpha).
 
-Anti-fauxHDR (cinematic, restrained): `strength=1.0, natural=1.0` — lift capped
-per-pixel (~13 lsb max), saturation compensation neutralized, lift concentrated in
-deepest shadows.
+## Installation
 
-Anti-haze (for very dark content, mean Y < 40): add `veil=0.5` — removes the
-low-frequency veil (dark channel 39 -> 18 measured) while keeping brightness.
-C API note: max 28 positional args per invoke; the template is sized to fit.
+The [releases](https://github.com/Selur/HDRAGC-Next/releases) contain, per platform:
 
-## Build (Linux)
+- `HDRAGCNext-<version>-<platform>.zip`: the plugin file (`HDRAGCNext.dll`, `libHDRAGCNext.so`,
+  `libHDRAGCNext.dylib`) for AviSynth+ and manual VapourSynth installs; copy it into the plugin folder.
+- a wheel for VapourSynth: `pip install vapoursynth_hdragcnext-<version>-py3-none-<platform>.whl` installs the plugin
+  into `site-packages/vapoursynth/plugins`, where VapourSynth loads it automatically.
 
-```bash
-# 1. AviSynth+ core (no official Linux binary; v3.7.5 pinned in CI)
-git clone --depth 1 --branch v3.7.5 https://github.com/AviSynth/AviSynthPlus.git avs
-cmake -S avs -B avsbuild -GNinja -DCMAKE_BUILD_TYPE=Release
-ninja -C avsbuild AvsCore
-
-# 2. this plugin
-cmake -S . -B pbuild -GNinja -DAVISYNTH_INCLUDE_DIR=$PWD/avs/avs_core/include
-ninja -C pbuild          # -> hdragc_next.so (+ rawsrc.so test input)
-
-# 3. test suite (16 groups: T1-T16 incl. real dark frames)
-gcc -O1 -o host test/host.c -I avs/avs_core/include -L avsbuild/avs_core -lavisynth -lm
-LD_LIBRARY_PATH=$PWD/avsbuild/avs_core ./host pbuild/hdragc_next.so
-```
-
-Windows (MSVC): see `.github/workflows/build.yml` (pinned to `windows-2022`
-which carries Visual Studio 2022; `windows-latest`/2025 no longer does).
+Windows x64, Linux x86_64 (glibc 2.28+) and macOS arm64 (11.0+). The Windows build links its runtime statically: no
+Visual C++ redistributable is needed.
 
 ## Usage
 
 ```avs
-LoadPlugin("hdragc_next.dll")   # .so on Linux
-ConvertToYUV420P16()
-HDRAGCNext(strength=0.8, temporal=0.85, output_bits=8, dither="blue")
+# AviSynth+
+ConvertBits(16)
+HDRAGCNext(strength=0.8, output_bits=8)
 ```
 
-## Interfaces
-
-- AviSynth+ (`hdragc_next` / `hdragcnext_avs.so` / `.dll`)
-- VapourSynth  (`core.hlgef.HDRAGCNext` / `hdragcnext_vs.so` / `.dll`)
-
-Both link the same `hdragc_core`; see docs/M1_DUAL_CORE.md and
-docs/M2_VS_ADAPTER.md.
-
-## Repository layout
-
-```
-src/hdragc_next.cpp   filter implementation (M1-M7)
-src/rawsrc.cpp        raw YV12 reader (enables real-content testing)
-test/host.c           C-API verification suite (16 test groups)
-docs/DESIGN.md        full design document v2.2
-.github/workflows/    CI: Linux full pipeline + Windows MSVC build
+```python
+# VapourSynth
+clip = core.resize.Point(clip, format=vs.YUV420P16)
+clip = core.hlgef.HDRAGCNext(clip, strength=0.8, output_bits=8)
 ```
 
-## Design notes
+Presets to start from:
 
-Five findings from real-world dark frames shaped the current algorithm —
-percentile guard band, anti-ring detail rolloff, stretch blending (anti-haze),
-default tau, and adaptive test assertions. See `docs/DESIGN.md` SS10.5, SS15.7, SS28.
+- Underexposed footage: `strength=1.0, protect_highlights=0.9, shadow_threshold=0.45, mask_gamma=1.2`
+- Restrained, no "HDR look": `strength=1.0, natural=1.0`
+- Very dark footage that turns hazy: add `veil=0.5`
 
-## Acknowledgements
+## Parameters
 
-Plugin skeleton follows the AVS_linkage pattern from
-[denmase/colorrestore](https://github.com/denmase/colorrestore).
+| Parameter | Default | Meaning |
+|---|---|---|
+| `strength` | 0.8 | Shadow lift, 0-1. 0 applies only the global curve and leaves chroma alone. VapourSynth also accepts the name `gain` |
+| `protect_highlights` | 0.8 | Highlight compression, 0-1 |
+| `auto_points` | true | Black and white point from the 1 % and 99 % percentiles of the frame |
+| `black_point`, `white_point` | 0.0 | Fixed points (0-1) with `auto_points=false`; 0 and 0 is the full range |
+| `temporal` | 0.85 | Smoothing of the curve parameters over time, 0-0.99 |
+| `temporal_mode` | "iir" | "iir": recursive smoothing with scene cut detection; "window": mean over `temporal_radius` frames on both sides, across cuts |
+| `temporal_radius` | 4 | Radius for `temporal_mode="window"`, 0-100 |
+| `scene_cut` | 0.35 | Difference between two frames that counts as a cut |
+| `scene_cut_low` | 0.20 | Two frames in a row above this also count as a cut |
+| `saturation` | 1.0 | Saturation factor |
+| `auto_saturation` | true | Raises the saturation of dark frames |
+| `chroma_mode` | "luma_ratio" | "luma_ratio": saturation follows the local brightness gain; "simple": one factor for the frame |
+| `luma_ratio_mix` | 0.7 | How far the saturation follows the brightness gain, 0-1 |
+| `chroma_softknee` | 0.9 | Where the soft limit of the saturation starts, 0-1 |
+| `levels` | 4 | Pyramid levels, 2-6 (fewer on small frames) |
+| `local_mix` | 1.0 | 0: the same lift everywhere, 1: lift only in the shadow mask |
+| `shadow_threshold` | 0.35 | Luma below which the shadow mask starts; 0 or less: from the median of the frame |
+| `mask_gamma` | 2.0 | Falloff of the shadow mask. Values above 1.2 are treated as 1.2 in dark frames |
+| `output_bits` | 0 | 8, 10, 12, 14 or 16; 0: as the input |
+| `dither` | "blue" | Dithering when the bit depth is reduced: "none", "ordered", "blue" |
+| `show` | "none" | Shows the shadow "mask", the toned "base" or the "lift" (grey: no change) as luma |
+| `natural` | 0.0 | 0-1: limits the lift per pixel and the change of saturation |
+| `veil` | 0.0 | 0-1: removes the low frequencies of the lift, against haze |
+| `opt` | -1 | CPU kernels: -1 best available, 0 C, 1 SSE2, 2 SSE4.1, 3 AVX, 4 AVX2, 5 NEON |
+
+`scene_cooldown`, `detail_gain` and `mask_level` are accepted for compatibility with the original and have no effect
+(they have none there either).
+
+## Differences from the original
+
+In linear playback the picture is the same apart from rounding (differences of 1 in few pixels), except for these
+fixes:
+
+- Chroma and the `show` output were wrong at sizes that do not halve evenly (1920x1080 among them) and for YUV 4:2:2:
+  the enlarged maps were not aligned with the picture.
+- VapourSynth: `output_bits` corrupted memory, `temporal_mode="window"` read frames it had not requested, and parallel
+  requests could change the result.
+- The result after seeking differed from the one of linear playback. `temporal_radius` no longer matters in "iir" mode.
+- Unknown values of string parameters are an error instead of the default.
+- Gray clips, clips with alpha (AviSynth+) and the parameter name `strength` (VapourSynth) are accepted.
+
+## Building
+
+Meson and a C++17 compiler; all headers are included.
+
+```
+meson setup build
+meson compile -C build
+meson test -C build        # SIMD kernels against C
+```
+
+Windows: `build.bat` (meson + ninja, clang-cl if found, else MSVC; static runtime). Use clang-cl: MSVC does not vectorise
+the kernels, so its build is correct but no faster than C. A VapourSynth wheel:
+`pip wheel .`.
+
+Tests: `meson test` (every instruction set of the CPU against C on random data), `test/test_hdragcnext.py [plugin]`
+(VapourSynth), `test/test_avs.py <avs2yuv64.exe> <plugin>` (AviSynth+ on Windows, compared with VapourSynth),
+`test/host.c` (AviSynth+ on Linux through the C API), `build/bench` (speed per instruction set).
+
+The original design document is `docs/DESIGN.md` (Indonesian).
+
+## License
+
+GPL-3.0, see `LICENSE`. The vendored AviSynth+ and VapourSynth headers keep their own licenses (`include/`).
+
+## Credits
+
+- Algorithm and original implementation: [denmase/HDRAGC-Next](https://github.com/denmase/HDRAGC-Next)

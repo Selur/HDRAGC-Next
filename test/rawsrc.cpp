@@ -1,5 +1,5 @@
 // RawSourceYV12 - minimal raw YV12 file reader plugin (proof-of-concept input)
-#include <avisynth.h>
+#include "avisynth.h"
 #include <cstdio>
 #include <cstring>
 

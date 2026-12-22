@@ -1,9 +1,19 @@
+# Local notes, not part of the repository
+CLAUDE.md
+
+# Build output
 build*/
-pbuild/
-avs/
-avsbuild/
-*.so
-*.dll
+builddir/
+wheelhouse/
+dist/
+*.obj
 *.o
-host
+*.dll
+*.so
+*.dylib
+*.exe
 *.yuv
+
+# Python
+__pycache__/
+*.pyc

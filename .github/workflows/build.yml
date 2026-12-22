@@ -1,134 +1,153 @@
-name: build
+name: Build
 
 on:
   push:
-    branches: [ main ]
+    branches: [master, main]
+    tags: ['v*']
   pull_request:
+  workflow_dispatch:
 
-env:
-  AVS_VERSION: v3.7.5
+# A newer push to the same branch or tag supersedes the running build.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  # ---------------------------------------------------------------------------
-  # Linux: build AvsCore, build the dual-interface plugin, run the full
-  # T1-T17 suite (incl. real-frame T16) through the C API test host.
-  # ---------------------------------------------------------------------------
-  linux:
-    runs-on: ubuntu-latest
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '11.0'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Windows x64, os: windows-latest, archs: AMD64, platform: windows-x64, vsenv: '--vsenv', cxx: clang-cl }
+          - { name: Linux x86_64, os: ubuntu-latest, archs: x86_64, platform: linux-x86_64, vsenv: '', cxx: '' }
+          - { name: macOS arm64, os: macos-latest, archs: arm64, platform: macos-arm64, vsenv: '', cxx: '' }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - name: Install dependencies
-        run: sudo apt-get update && sudo apt-get install -y ninja-build
-
-      - name: Fetch AviSynth+ source
+      # The clang-cl of Visual Studio matches its STL (the runner's separate LLVM can be too old for it).
+      - name: Use the clang-cl of Visual Studio
+        if: runner.os == 'Windows'
+        shell: bash
         run: |
-          curl -sL --retry 3 -o avs.tar.gz \
-            https://codeload.github.com/AviSynth/AviSynthPlus/tar.gz/refs/tags/${{ env.AVS_VERSION }}
-          mkdir -p avs
-          tar xzf avs.tar.gz -C avs --strip-components=1
+          vs=$("/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe" -latest -property installationPath)
+          llvm="$vs/VC/Tools/Llvm/x64/bin"
+          "$llvm/clang-cl.exe" --version
+          cygpath -w "$llvm" >> "$GITHUB_PATH"
 
-      - name: Cache AviSynth+ core build
-        id: cache-avs
+      # Every kernel tier of the runner (SSE2/SSE4.1/AVX/AVX2 or NEON) against the C kernels on random data.
+      - name: Kernel test
+        shell: bash
+        run: |
+          python -m pip install meson ninja
+          if [ -n "${{ matrix.cxx }}" ]; then export CXX=${{ matrix.cxx }}; fi
+          meson setup kt ${{ matrix.vsenv }}
+          meson test -C kt --print-errorlogs
+
+      - name: Build wheel
+        uses: pypa/cibuildwheel@v4.3
+        env:
+          # The plugin only uses the VapourSynth/AviSynth+ C++ APIs, so one interpreter is enough;
+          # the wheel is re-tagged to py3-none below.
+          CIBW_BUILD: cp312-*
+          CIBW_SKIP: '*-musllinux*'
+          CIBW_ARCHS: ${{ matrix.archs }}
+          CIBW_MANYLINUX_X86_64_IMAGE: manylinux_2_28
+          CIBW_REPAIR_WHEEL_COMMAND_MACOS: ''
+          # The runtime is linked statically (b_vscrt=mt), so delvewheel would have nothing to bundle.
+          CIBW_REPAIR_WHEEL_COMMAND_WINDOWS: ''
+          # Meson would otherwise pick MinGW g++ on the runner, whose DLL needs libstdc++/libgcc
+          # at load time. Build with clang-cl in the MSVC environment and link the runtime statically instead.
+          CIBW_ENVIRONMENT_WINDOWS: CXX=clang-cl
+          CIBW_CONFIG_SETTINGS_WINDOWS: setup-args=--vsenv setup-args=-Db_vscrt=mt
+          # Installs the wheel together with the VapourSynth PyPI package: formats, shadow lift, kernel tiers, request
+          # order, scene changes, map alignment, invalid arguments.
+          CIBW_TEST_REQUIRES: numpy
+          CIBW_TEST_COMMAND: python {project}/test/test_hdragcnext.py
+
+      - name: Re-tag wheel as Python-independent
+        shell: bash
+        run: |
+          python -m pip install wheel
+          python -m wheel tags --python-tag py3 --abi-tag none --remove wheelhouse/*.whl
+          ls wheelhouse
+
+      # AviSynth+ (and manual VapourSynth installs) need the bare plugin file, not a wheel.
+      - name: Package plugin binary
+        shell: bash
+        run: |
+          version=$(sed -n "s/^  version : '\(.*\)'$/\1/p" meson.build)
+          mkdir -p plugin
+          python -c "
+          import glob, os, zipfile
+          wheel = glob.glob('wheelhouse/*.whl')[0]
+          with zipfile.ZipFile(wheel) as z:
+              for name in z.namelist():
+                  if '/plugins/' in name and name.rsplit('.', 1)[-1] in ('dll', 'so', 'dylib'):
+                      open(os.path.join('plugin', os.path.basename(name)), 'wb').write(z.read(name))
+          "
+          cp README.md LICENSE plugin/
+          ls plugin
+          (cd plugin && python -m zipfile -c "../HDRAGCNext-${version}-${{ matrix.platform }}.zip" *)
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: build-${{ matrix.platform }}
+          path: |
+            wheelhouse/*.whl
+            HDRAGCNext-*.zip
+
+  # The AviSynth+ interface on Linux: test/host.c runs the plugin in AviSynth+ through its C API.
+  avisynth:
+    name: AviSynth+ test
+    runs-on: ubuntu-latest
+    env:
+      AVS_VERSION: v3.7.5
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Cached AviSynth+
+        id: avs
         uses: actions/cache@v4
         with:
-          path: avsbuild
-          key: avs-${{ env.AVS_VERSION }}-${{ runner.os }}-${{ hashFiles('.github/workflows/build.yml') }}
+          path: avs-install
+          key: avs-${{ env.AVS_VERSION }}-${{ runner.os }}
 
-      - name: Build AvsCore
-        if: steps.cache-avs.outputs.cache-hit != 'true'
+      - name: Build AviSynth+
+        if: steps.avs.outputs.cache-hit != 'true'
         run: |
-          cmake -S avs -B avsbuild -GNinja -DCMAKE_BUILD_TYPE=Release
-          ninja -C avsbuild AvsCore
+          git clone --depth 1 --branch "$AVS_VERSION" https://github.com/AviSynth/AviSynthPlus.git avs-src
+          cmake -S avs-src -B avs-build -DCMAKE_BUILD_TYPE=Release -DENABLE_PLUGINS=OFF -DCMAKE_INSTALL_PREFIX="$PWD/avs-install"
+          cmake --build avs-build -j"$(nproc)"
+          cmake --install avs-build
 
-      - name: Build plugin (dual-interface - AVS + VS in one binary)
+      - name: Build and test
         run: |
-          cmake -S . -B pbuild -GNinja \
-            -DAVISYNTH_INCLUDE_DIR="$PWD/avs/avs_core/include"
-          ninja -C pbuild
+          python -m pip install meson ninja
+          meson setup build
+          meson compile -C build
+          gcc -O1 -o build/host test/host.c -I avs-install/include/avisynth -L avs-install/lib -lavisynth -lm
+          LD_LIBRARY_PATH="$PWD/avs-install/lib" build/host "$PWD/build/libHDRAGCNext.so"
 
-      - name: Build test host
-        run: |
-          gcc -O1 -o host test/host.c \
-            -I avs/avs_core/include \
-            -L avsbuild/avs_core -lavisynth -lm
-
-      - name: Run test suite (T1-T17)
-        run: LD_LIBRARY_PATH="$PWD/avsbuild/avs_core" ./host pbuild/hdragc_next.so
-
-      - name: Upload dual-interface artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: hdragc-next-linux-x86_64
-          path: pbuild/hdragc_next.so
-
-  # ---------------------------------------------------------------------------
-  # Windows: MSVC static-runtime build; runtime smoke test of BOTH interfaces.
-  # ---------------------------------------------------------------------------
-  windows:
-    # PIN windows-2022: windows-latest no longer ships VS2022.
-    runs-on: windows-2022
+  release:
+    name: GitHub release
+    needs: [build, avisynth]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Fetch AviSynth+ headers
-        run: |
-          curl.exe -sL --retry 3 -o avs.tar.gz `
-            https://codeload.github.com/AviSynth/AviSynthPlus/tar.gz/refs/tags/${{ env.AVS_VERSION }}
-          mkdir avs
-          tar xzf avs.tar.gz -C avs --strip-components=1
-
-      - name: Build plugin (MSVC, static runtime, dual-interface)
-        run: |
-          cmake -S . -B pbuild -G "Visual Studio 17 2022" -A x64 `
-            -DAVISYNTH_INCLUDE_DIR="$PWD/avs/avs_core/include"
-          cmake --build pbuild --config Release
-
-      - name: Verify static dependencies (no vcruntime/msvcp/libstdc++)
-        shell: pwsh
-        run: |
-          $dll = "pbuild/Release/hdragc_next.dll"
-          if (Get-Command objdump -ErrorAction SilentlyContinue) {
-            $deps = (objdump -p $dll | Select-String "DLL Name") -join " "
-            $exp  = (objdump -p $dll | Select-String "AvisynthPluginInit|VapourSynthPluginInit") -join " "
-          } else {
-            $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-            $dumpbin = & $vswhere -latest -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find "VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Select-Object -First 1
-            $deps = (& $dumpbin /dependents $dll) -join " "
-            $exp  = (& $dumpbin /exports $dll | Select-String "AvisynthPluginInit|VapourSynthPluginInit") -join " "
-          }
-          Write-Output "Dependencies: $deps"
-          if ($deps -match "vcruntime140|msvcp140|libstdc\+\+|libgcc") {
-            Write-Error "Non-static dependency detected"; exit 1
-          }
-          if ($exp -notmatch "VapourSynthPluginInit2" -or $exp -notmatch "AvisynthPluginInit3") {
-            Write-Error "Entry points missing: $exp"; exit 1
-          }
-          Write-Output "Entry points OK: $exp"
-
-      - name: VapourSynth runtime smoke test
-        run: |
-          pip install vapoursynth
-          @'
-          import vapoursynth as vs
-          core = vs.core
-          core.std.LoadPlugin(path='pbuild/Release/hdragc_next.dll')
-          assert 'HDRAGCNext' in dir(core.hlgef)
-          for fmt in (vs.YUV420P8, vs.YUV420P16, vs.YUV444P16):
-              src = core.std.BlankClip(width=64, height=64, length=3, format=fmt)
-              pas = core.hlgef.HDRAGCNext(src, gain=0.0)
-              d = core.std.PlaneStats(core.std.Expr([src, pas], 'x y - abs'))
-              assert d.get_frame(0).props['PlaneStatsMax'] == 0.0, fmt
-          try:
-              core.hlgef.HDRAGCNext(core.std.BlankClip(format=vs.RGB24)).get_frame(0)
-              raise SystemExit('RGB24 NOT rejected')
-          except Exception:
-              pass
-          print('PASS: VS smoke test (windows, static dll)')
-          '@ | python -
-
-      - name: Upload dual-interface artifact
-        uses: actions/upload-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
-          name: hdragc-next-windows-x64
-          path: pbuild/Release/hdragc_next.dll
+          pattern: build-*
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v3
+        with:
+          files: |
+            dist/**/*.whl
+            dist/**/*.zip
+          generate_release_notes: true
