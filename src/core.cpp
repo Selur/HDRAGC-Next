@@ -76,15 +76,17 @@ static void Downsample2x(const Buffer& s, Buffer& dst)
 
 static void Upsample2x(const Buffer& s, Buffer& dst, int dw, int dh)
 {
+    // an axis that already has the target size is copied
+    const bool sx = dw != s.w, sy = dh != s.h;
     dst.alloc(dw, dh);
     for (int y = 0; y < dh; y++) {
-        float gy = (y + 0.5f) * 0.5f - 0.5f;
+        float gy = sy ? (y + 0.5f) * 0.5f - 0.5f : (float)y;
         int y0 = (int)floorf(gy); float fy = gy - y0;
         int y1 = y0 + 1;
         y0 = y0 < 0 ? 0 : (y0 >= s.h ? s.h - 1 : y0);
         y1 = y1 < 0 ? 0 : (y1 >= s.h ? s.h - 1 : y1);
         for (int x = 0; x < dw; x++) {
-            float gx = (x + 0.5f) * 0.5f - 0.5f;
+            float gx = sx ? (x + 0.5f) * 0.5f - 0.5f : (float)x;
             int x0 = (int)floorf(gx); float fx = gx - x0;
             int x1 = x0 + 1;
             x0 = x0 < 0 ? 0 : (x0 >= s.w ? s.w - 1 : x0);
@@ -238,13 +240,25 @@ RawFrameParams TemporalAnalyzer::GetRaw(int n, void* ctx)
 }
 
 // ---- chroma ----
-static void UpsampleTo(const Buffer& s, Buffer& dst, int dw, int dh)
+// Enlarges a map of pyramid base size to dw x dh. Each axis follows the pyramid level sizes (lw[i], lh[i], i = L is the
+// base) up to its target, so the map stays aligned with the picture at sizes that do not halve evenly (e.g. 1080p) and
+// when only one axis is subsampled (4:2:2).
+static void UpsampleTo(const Buffer& s, Buffer& dst, int dw, int dh, const int* lw, const int* lh, int L)
 {
     Buffer cur = s;
-    while (cur.w < dw || cur.h < dh) {
+    if (cur.w > dw || cur.h > dh) {   // tiny frames: base larger than the chroma planes
         Buffer nx;
-        int tw = cur.w * 2 < dw ? cur.w * 2 : dw;
-        int th = cur.h * 2 < dh ? cur.h * 2 : dh;
+        nx.alloc(std::min(cur.w, dw), std::min(cur.h, dh));
+        for (int y = 0; y < nx.h; y++)
+            for (int x = 0; x < nx.w; x++)
+                nx.d[(size_t)y * nx.w + x] = cur.d[(size_t)(y * cur.h / nx.h) * cur.w + x * cur.w / nx.w];
+        cur = nx;
+    }
+    for (int i = L - 1; i >= 0; i--) {
+        const int tw = (lw[i] <= dw && lw[i] > cur.w) ? lw[i] : cur.w;
+        const int th = (lh[i] <= dh && lh[i] > cur.h) ? lh[i] : cur.h;
+        if (tw == cur.w && th == cur.h) continue;
+        Buffer nx;
         Upsample2x(cur, nx, tw, th);
         cur = nx;
     }
@@ -254,7 +268,8 @@ static void UpsampleTo(const Buffer& s, Buffer& dst, int dw, int dh)
 static void ProcessChromaLR(const PlaneView& suv, const PlaneView& svv,
                             WritablePlaneView& du, WritablePlaneView& dv,
                             const Buffer& yin_base, const Buffer& yout_base,
-                            const Buffer& yout_full, int sbits, int dbits,
+                            const Buffer& yout_full, const int* lw, const int* lh, int L,
+                            int sbits, int dbits,
                             ChromaMode mode, float g_sat, float mix, float softknee,
                             DitherMode dm, const float* blue)
 {
@@ -290,7 +305,7 @@ static void ProcessChromaLR(const PlaneView& suv, const PlaneView& svv,
             float r = (yout_base.d[j] + eps) / (yin_base.d[j] + eps);
             rbase.d[j] = std::min(1.5f, std::max(0.8f, r));
         }
-        UpsampleTo(rbase, rup, cw, ch);
+        UpsampleTo(rbase, rup, cw, ch, lw, lh, L);
     }
 
     for (int y = 0; y < ch; y++) {
@@ -513,6 +528,9 @@ void HDRAGCCore::processFrame(const PlaneView yuv_in[3], WritablePlaneView out[3
         L++;
     }
 
+    int lw[8], lh[8];
+    for (int i = 0; i <= L; i++) { lw[i] = lvl[i].w; lh[i] = lvl[i].h; }
+
     std::vector<Buffer> det(L);
     for (int i = 0; i < L; i++)
         Upsample2x(lvl[i+1], det[i], lvl[i].w, lvl[i].h);
@@ -581,7 +599,7 @@ void HDRAGCCore::processFrame(const PlaneView yuv_in[3], WritablePlaneView out[3
             }
         }
         Buffer full;
-        UpsampleTo(dbg, full, W, H);
+        UpsampleTo(dbg, full, W, H, lw, lh, L);
         const float dmax = (float)((1 << out_bits) - 1);
         for (int y = 0; y < H; y++) {
             uint8_t* row = dy.data + (size_t)y * dy.stride;
@@ -649,7 +667,7 @@ void HDRAGCCore::processFrame(const PlaneView yuv_in[3], WritablePlaneView out[3
 
     PlaneView suv { su.data, su.stride, su.w, su.h, src_bits_ };
     PlaneView svv { sv.data, sv.stride, sv.w, sv.h, src_bits_ };
-    ProcessChromaLR(suv, svv, du, dv, yin_base, base, cur, src_bits_, out_bits,
+    ProcessChromaLR(suv, svv, du, dv, yin_base, base, cur, lw, lh, L, src_bits_, out_bits,
                     (ChromaMode)p_.chroma_mode, g_sat, p_.luma_ratio_mix,
                     p_.chroma_softknee, dither_, blue);
 }
