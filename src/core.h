@@ -126,7 +126,6 @@ private:
     int src_bits_;
     DitherMode dither_;
     float blue64_[64][64];
-    float lut_buf_[4096];
     TemporalAnalyzer analyzer_;
 };
 

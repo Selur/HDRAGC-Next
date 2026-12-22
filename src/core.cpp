@@ -479,13 +479,14 @@ void HDRAGCCore::processFrame(const PlaneView yuv_in[3], WritablePlaneView out[3
     WritablePlaneView& dy = out[0];
     WritablePlaneView& du = out[1];
     WritablePlaneView& dv = out[2];
-    const float* lut = lut_buf_;
+    std::vector<float> lut_buf(kLutSize);   // per call: frames are processed in parallel
+    const float* lut = lut_buf.data();
     const float* blue = (const float*)blue64_;
 
     TemporalAnalyzer::FrameState st = analyzer_.GetState(n, ctx);
     float black = st.black, white = st.white, tau_state = st.tau;
     if (white - black < 1e-4f) { black = 0.0f; white = 1.0f; }
-    const bool lut_ok = BuildToneLut(lut_buf_, black, white, p_.strength, p_.protect);
+    const bool lut_ok = BuildToneLut(lut_buf.data(), black, white, p_.strength, p_.protect);
     (void)lut_ok;
 
     if (p_.strength <= 0.0f) {
