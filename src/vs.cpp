@@ -121,6 +121,8 @@ static void VS_CC hlgefCreate(const VSMap* in, VSMap* out, void*, VSCore* core, 
     p.natural          = mgetf(in, "natural",            0.0f, vsapi);
     p.veil             = mgetf(in, "veil",               0.0f, vsapi);
 
+    p.output_bits = out_bits;   // the core writes this depth
+
     HLGEFData* d = new HLGEFData;
     d->node = node;
     d->vi = *invi;
