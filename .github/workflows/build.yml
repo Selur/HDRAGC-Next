@@ -46,6 +46,7 @@ jobs:
           cmake -S . -B pbuild -GNinja \
             -DAVISYNTH_INCLUDE_DIR="$PWD/avs/avs_core/include"
           ninja -C pbuild
+          ctest --test-dir pbuild --output-on-failure
 
       - name: Build test host
         run: |
@@ -78,11 +79,12 @@ jobs:
           mkdir avs
           tar xzf avs.tar.gz -C avs --strip-components=1
 
-      - name: Build plugin (MSVC, static runtime, dual-interface)
+      - name: Build plugin (clang-cl, static runtime, dual-interface)
         run: |
-          cmake -S . -B pbuild -G "Visual Studio 17 2022" -A x64 `
+          cmake -S . -B pbuild -G "Visual Studio 17 2022" -A x64 -T ClangCL `
             -DAVISYNTH_INCLUDE_DIR="$PWD/avs/avs_core/include"
           cmake --build pbuild --config Release
+          ctest --test-dir pbuild -C Release --output-on-failure
 
       - name: Verify static dependencies (no vcruntime/msvcp/libstdc++)
         shell: pwsh

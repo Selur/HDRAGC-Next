@@ -106,3 +106,9 @@ default tau, and adaptive test assertions. See `docs/DESIGN.md` SS10.5, SS15.7, 
 
 Plugin skeleton follows the AVS_linkage pattern from
 [denmase/colorrestore](https://github.com/denmase/colorrestore).
+
+## SIMD
+
+The inner loops are in `src/simd/kernels_impl.hpp`, compiled once per instruction set (C, SSE2, SSE4.1, AVX, AVX2,
+NEON) and chosen at run time. All of them give the same output; `ctest` checks this. They are vectorised by the
+compiler: use GCC or Clang. On Windows configure with `-T ClangCL`; a plain MSVC build is correct, but slower.
