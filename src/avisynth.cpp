@@ -44,13 +44,12 @@ public:
         out_bits_ = bits;
         vi = out_vi;   // GenericVideoFilter exposes base `vi` via GetVideoInfo()
 
-        IScriptEnvironment* env_c = env;
         PClip child_c = child;
         int sbits = src_bits_;
         hdragc::FrameSrc src;
         src.num_frames = child->GetVideoInfo().num_frames;
-        src.fetch = [child_c, env_c, sbits](int n, hdragc::PlaneView& y, void*) -> void* {
-            PVideoFrame* f = new PVideoFrame(child_c->GetFrame(n, env_c));
+        src.fetch = [child_c, sbits](int n, hdragc::PlaneView& y, void* ctx) -> void* {
+            PVideoFrame* f = new PVideoFrame(child_c->GetFrame(n, (IScriptEnvironment*)ctx));
             y.data   = (*f)->GetReadPtr(PLANAR_Y);
             y.stride = (*f)->GetPitch(PLANAR_Y);
             y.w      = (*f)->GetRowSize(PLANAR_Y) / ((sbits == 8) ? 1 : 2);
@@ -92,7 +91,7 @@ public:
             { dst->GetWritePtr(PLANAR_V), dst->GetPitch(PLANAR_V),
               dst->GetRowSize(PLANAR_V) / ((out_bits_ == 8) ? 1 : 2), dst->GetHeight(PLANAR_V), out_bits_ },
         };
-        core_->processFrame(in, o, n, nullptr);
+        core_->processFrame(in, o, n, env);
         return dst;
     }
 };

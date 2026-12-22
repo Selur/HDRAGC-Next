@@ -14,7 +14,6 @@ struct HLGEFData {
     VSNode* node;
     VSVideoInfo vi;
     int src_bits;
-    int req_span;
     HDRAGCCore* core;
 };
 
@@ -38,11 +37,10 @@ static const VSFrame* VS_CC hlgefGetFrame(int n, int activationReason, void* ins
 {
     HLGEFData* d = (HLGEFData*)instanceData;
     if (activationReason == arInitial) {
-        // Request every frame the temporal analyzer may read (anchor span):
-        // [n - 2*radius, n]. Processing resumes in arAllFramesReady.
-        int lo = n - d->req_span; if (lo < 0) lo = 0;
-        for (int k = lo; k <= n; k++)
-            vsapi->requestFrameFilter(k, d->node, frameCtx);
+        // The frame itself and every frame the temporal analyzer has not measured yet.
+        for (int k : d->core->missingFrames(n))
+            if (k != n) vsapi->requestFrameFilter(k, d->node, frameCtx);
+        vsapi->requestFrameFilter(n, d->node, frameCtx);
         return nullptr;
     }
     // arAllFramesReady
@@ -157,7 +155,6 @@ static void VS_CC hlgefCreate(const VSMap* in, VSMap* out, void*, VSCore* core, 
     };
     src.release = [vsapi](void* token) { vsapi->freeFrame((const VSFrame*)token); };
 
-    d->req_span = p.temporal_radius * 2;
     d->core = new HDRAGCCore(p, std::move(src), d->src_bits);
     vsapi->createVideoFilter(out, "HDRAGCNext", &d->vi, hlgefGetFrame, hlgefFree,
                              fmParallel, nullptr, 0, d, core);

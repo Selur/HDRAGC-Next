@@ -94,9 +94,14 @@ public:
     struct FrameState { float black, white, tau; int dark; };
     FrameState GetState(int n, void* ctx);
 
+    // Frames GetState(n) still has to read. Statistics are never dropped, so
+    // these are all frames a host has to request beforehand.
+    std::vector<int> MissingFrames(int n);
+
 private:
     static FrameState Lerp(const FrameState& p, const RawFrameParams& r, float a);
     RawFrameParams GetRaw(int n, void* ctx);
+    void Range(int n, int& lo, int& hi) const;
 
     FrameSrc src_;
     int src_bits_;
@@ -105,9 +110,9 @@ private:
     float alpha_;
     int radius_, mode_;
     float scene_cut_, scene_cut_low_;
-    int cooldown_init_, cooldown_, suspect_;
+    int cooldown_init_;
+    int lead_;                      // frames the IIR filter starts before n
     std::map<int, RawFrameParams> raw_cache_;
-    std::map<int, FrameState> state_cache_;
     std::mutex mu_;
 };
 
@@ -118,6 +123,8 @@ public:
 
     // Process one frame. yuv_in[3] = Y,U,V of source frame n;
     // out[3] = writable destination planes (format chosen by adapter).
+    std::vector<int> missingFrames(int n) { return analyzer_.MissingFrames(n); }
+
     void processFrame(const PlaneView yuv_in[3], WritablePlaneView out[3], int n, void* ctx);
 
 private:

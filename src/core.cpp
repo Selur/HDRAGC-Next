@@ -123,7 +123,28 @@ TemporalAnalyzer::TemporalAnalyzer(FrameSrc src, int src_bits, bool auto_points,
       fixed_black_(fixed_black), fixed_white_(fixed_white), shadow_thr_(shadow_threshold),
       alpha_(1.0f - temporal), radius_(radius), mode_(mode),
       scene_cut_(scene_cut), scene_cut_low_(scene_cut_low),
-      cooldown_init_(cooldown), cooldown_(0), suspect_(0) {}
+      cooldown_init_(cooldown)
+{
+    // The weight of the start value is temporal^lead_: below 1/1024.
+    lead_ = temporal > 0.f && temporal < 1.f ? (int)ceil(log(1.0 / 1024.0) / log((double)temporal)) : 8;
+    lead_ = std::min(700, std::max(8, lead_));
+}
+
+void TemporalAnalyzer::Range(int n, int& lo, int& hi) const
+{
+    lo = std::max(0, n - (mode_ == 1 ? radius_ : lead_));
+    hi = mode_ == 1 ? std::min(src_.num_frames - 1, n + radius_) : n;
+}
+
+std::vector<int> TemporalAnalyzer::MissingFrames(int n)
+{
+    int lo, hi;
+    Range(n, lo, hi);
+    std::vector<int> r;
+    std::lock_guard<std::mutex> lk(mu_);
+    for (int k = lo; k <= hi; k++) if (!raw_cache_.count(k)) r.push_back(k);
+    return r;
+}
 
 TemporalAnalyzer::FrameState TemporalAnalyzer::Lerp(const FrameState& p, const RawFrameParams& r, float a)
 {
@@ -133,66 +154,44 @@ TemporalAnalyzer::FrameState TemporalAnalyzer::Lerp(const FrameState& p, const R
                        r.dark };
 }
 
+// The state depends only on the clip, not on the order in which frames are requested: the IIR filter always starts
+// lead_ frames before n, where its start value has faded out.
 TemporalAnalyzer::FrameState TemporalAnalyzer::GetState(int n, void* ctx)
 {
     std::lock_guard<std::mutex> lk(mu_);
-    auto it = state_cache_.find(n);
-    if (it != state_cache_.end()) return it->second;
+    int lo, hi;
+    Range(n, lo, hi);
 
     if (mode_ == 1) {
         FrameState acc { 0, 0, 0, 0 };
-        int cnt = 0;
-        for (int k = n - radius_; k <= n + radius_; k++) {
-            if (k < 0 || k >= src_.num_frames) continue;
+        for (int k = lo; k <= hi; k++) {
             RawFrameParams r = GetRaw(k, ctx);
             acc.black += r.black; acc.white += r.white; acc.tau += r.tau;
-            cnt++;
         }
-        if (cnt == 0) cnt = 1;
-        FrameState s { acc.black / cnt, acc.white / cnt, acc.tau / cnt, 0 };
-        state_cache_[n] = s;
-        return s;
+        const int cnt = hi - lo + 1;
+        return FrameState { acc.black / cnt, acc.white / cnt, acc.tau / cnt, 0 };
     }
 
-    int m = -1;
-    if (!state_cache_.empty()) {
-        auto it2 = state_cache_.lower_bound(n);
-        if (it2 != state_cache_.begin()) { --it2; m = it2->first; }
-    }
-    const int max_gap = radius_ * 2;
-    if (m < 0 || n - m > max_gap) {
-        RawFrameParams r = GetRaw(n, ctx);
-        FrameState s { r.black, r.white, r.tau, r.dark };
-        state_cache_[n] = s;
-        cooldown_ = cooldown_init_; suspect_ = 0;
-        return s;
-    }
-    for (int i = m + 1; i <= n; i++) {
-        RawFrameParams r  = GetRaw(i, ctx);
-        RawFrameParams rp = GetRaw(i - 1, ctx);
+    RawFrameParams rp = GetRaw(lo, ctx);
+    FrameState cur { rp.black, rp.white, rp.tau, rp.dark };
+    bool suspect = false;
+    for (int i = lo + 1; i <= n; i++) {
+        RawFrameParams r = GetRaw(i, ctx);
         r.score = SceneScoreV2(rp, r);
-        const FrameState& prev = state_cache_[i - 1];
-        FrameState cur;
-        if (cooldown_ > 0) cooldown_--;
-        if (r.score >= scene_cut_) {
+        if (r.score >= scene_cut_ || (r.score >= scene_cut_low_ && suspect)) {
             cur = FrameState{ r.black, r.white, r.tau, r.dark };
-            cooldown_ = cooldown_init_; suspect_ = 0;
+            suspect = false;
         } else if (r.score >= scene_cut_low_) {
-            if (suspect_) {
-                cur = FrameState{ r.black, r.white, r.tau, r.dark };
-                cooldown_ = cooldown_init_; suspect_ = 0;
-            } else {
-                suspect_ = 1;
-                float a = alpha_ * 2.5f; if (a > 1.f) a = 1.f;
-                cur = Lerp(prev, r, a);
-            }
+            suspect = true;
+            float a = alpha_ * 2.5f; if (a > 1.f) a = 1.f;
+            cur = Lerp(cur, r, a);
         } else {
-            suspect_ = 0;
-            cur = Lerp(prev, r, alpha_);
+            suspect = false;
+            cur = Lerp(cur, r, alpha_);
         }
-        state_cache_[i] = cur;
+        rp = r;
     }
-    return state_cache_[n];
+    return cur;
 }
 
 RawFrameParams TemporalAnalyzer::GetRaw(int n, void* ctx)
