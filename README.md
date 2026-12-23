@@ -24,12 +24,6 @@ Dotted lines show which parameter controls which step (`strength=0` applies only
 alone; `output_bits` and `dither` act when the result is written):
 
 ```mermaid
----
-config:
-  layout: elk
-  elk:
-    nodePlacementStrategy: BRANDES_KOEPF
----
 flowchart TD
     IN["Input frame"] --> STAT["Measure black point, white<br/>point and shadow threshold"]
     STAT --> TIME["Smooth them over time"]
