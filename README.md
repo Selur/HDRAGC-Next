@@ -21,29 +21,31 @@ The result of a frame depends only on the clip, not on the order in which frames
 threads. Every instruction set and both hosts give the same output.
 
 Dotted lines show which parameter controls which step (`strength=0` applies only the tone curve and leaves chroma
-alone):
+alone; `output_bits` and `dither` act when the result is written):
 
 ```mermaid
+---
+config:
+  layout: elk
+  elk:
+    nodePlacementStrategy: BRANDES_KOEPF
+---
 flowchart TD
     IN["Input frame"] --> STAT["Measure black point, white<br/>point and shadow threshold"]
     STAT --> TIME["Smooth them over time"]
     TIME --> CURVE["Build the tone curve"]
     CURVE --> BASE["Apply it to the coarsest<br/>pyramid level, lift only<br/>in the shadow mask"]
     IN --> BASE
-    BASE --> VEIL["Reduce haze<br/>(off by default)"]
-    VEIL --> LUMA["Add the detail back,<br/>limit the lift"]
+    BASE --> LUMA["Add the detail back,<br/>limit the lift"]
     LUMA --> CHROMA["Adjust the saturation"]
-    CHROMA --> OUT["Output bit depth"]
 
     P1(["auto_points, black_point,<br/>white_point, shadow_threshold"]) -.-> STAT
     P2(["temporal, temporal_mode,<br/>temporal_radius,<br/>scene_cut, scene_cut_low"]) -.-> TIME
     P3(["strength, protect_highlights"]) -.-> CURVE
-    P4(["levels, local_mix,<br/>mask_gamma"]) -.-> BASE
-    P5(["veil"]) -.-> VEIL
+    P4(["levels, local_mix,<br/>mask_gamma, veil"]) -.-> BASE
+    P7(["saturation, auto_saturation,<br/>chroma_mode, luma_ratio_mix,<br/>chroma_softknee"]) -.-> CHROMA
     P6(["natural"]) -.-> LUMA
     P6 -.-> CHROMA
-    P7(["saturation, auto_saturation,<br/>chroma_mode, luma_ratio_mix,<br/>chroma_softknee"]) -.-> CHROMA
-    P8(["output_bits, dither"]) -.-> OUT
 ```
 
 ## Formats
